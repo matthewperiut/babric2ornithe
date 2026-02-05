@@ -169,9 +169,9 @@ $BaseUrl = "__BASE_URL__"
 
 Write-Host "Installing babric2ornithe v$Version..."
 
-$Arch = switch ([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture) {
-    "X64"  { "x86_64" }
-    "Arm64" { "arm64" }
+$Arch = switch ($env:PROCESSOR_ARCHITECTURE) {
+    "AMD64" { "x86_64" }
+    "ARM64" { "arm64" }
     default {
         Write-Error "Unsupported architecture: $_. babric2ornithe is available for x86_64 and arm64."
         exit 1
@@ -208,117 +208,11 @@ SCRIPT_EOF
 sed -i "s|__VERSION__|${VERSION}|g" "${SITE_DIR}/install.ps1"
 sed -i "s|__BASE_URL__|${BASE_URL}|g" "${SITE_DIR}/install.ps1"
 
-# Generate index.html
-cat > "${SITE_DIR}/index.html" << HTML_EOF
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>babric2ornithe v${VERSION}</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
-            background: #0d1117;
-            color: #e6edf3;
-            min-height: 100vh;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            padding: 2rem;
-        }
-        h1 { font-size: 2.5rem; margin-bottom: 0.5rem; }
-        .version {
-            font-size: 1rem;
-            color: #7ee787;
-            margin-bottom: 2rem;
-            font-weight: normal;
-        }
-        .desc {
-            color: #8b949e;
-            margin-bottom: 2.5rem;
-            text-align: center;
-            max-width: 500px;
-            line-height: 1.6;
-        }
-        .install-section { margin-bottom: 2rem; width: 100%; max-width: 620px; }
-        .install-section h2 {
-            font-size: 0.85rem;
-            text-transform: uppercase;
-            letter-spacing: 0.1em;
-            color: #8b949e;
-            margin-bottom: 0.5rem;
-        }
-        .cmd-box {
-            background: #161b22;
-            border: 1px solid #30363d;
-            border-radius: 8px;
-            padding: 1rem 1.25rem;
-            font-family: "SF Mono", "Fira Code", monospace;
-            font-size: 0.9rem;
-            position: relative;
-            cursor: pointer;
-            transition: border-color 0.2s;
-            overflow-x: auto;
-            white-space: nowrap;
-        }
-        .cmd-box:hover { border-color: #58a6ff; }
-        .cmd-box::after {
-            content: "click to copy";
-            position: absolute;
-            right: 1rem;
-            top: 50%;
-            transform: translateY(-50%);
-            font-size: 0.7rem;
-            color: #484f58;
-            pointer-events: none;
-        }
-        .cmd-box.copied::after { content: "copied!"; color: #7ee787; }
-        .platforms {
-            margin-top: 2.5rem;
-            text-align: center;
-            color: #484f58;
-            font-size: 0.8rem;
-        }
-        .platforms span { margin: 0 0.5rem; }
-    </style>
-</head>
-<body>
-    <h1>babric2ornithe</h1>
-    <p class="version">v${VERSION}</p>
-    <p class="desc">Migrate Babric-based Minecraft mod projects to Ornithe. Handles mapping migration, build.gradle transformation, dependency management, and more.</p>
-
-    <div class="install-section">
-        <h2>macOS / Linux</h2>
-        <div class="cmd-box" onclick="copyCmd(this)">curl -fsSL ${BASE_URL}/install.sh | sh</div>
-    </div>
-
-    <div class="install-section">
-        <h2>Windows (PowerShell)</h2>
-        <div class="cmd-box" onclick="copyCmd(this)">irm ${BASE_URL}/install.ps1 | iex</div>
-    </div>
-
-    <div class="platforms">
-        <span>macOS x86_64</span>
-        <span>macOS arm64</span>
-        <span>Linux x86_64</span>
-        <span>Linux arm64</span>
-        <span>Windows x86_64</span>
-        <span>Windows arm64</span>
-    </div>
-
-    <script>
-        function copyCmd(el) {
-            navigator.clipboard.writeText(el.textContent.replace("click to copy", "").trim());
-            el.classList.add("copied");
-            setTimeout(() => el.classList.remove("copied"), 1500);
-        }
-    </script>
-</body>
-</html>
-HTML_EOF
+# Generate index.html from template
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cp "${SCRIPT_DIR}/index.html" "${SITE_DIR}/index.html"
+sed -i "s|__VERSION__|${VERSION}|g" "${SITE_DIR}/index.html"
+sed -i "s|__BASE_URL__|${BASE_URL}|g" "${SITE_DIR}/index.html"
 
 echo ""
 echo "=== Site generated at ${SITE_DIR}/ ==="

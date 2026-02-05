@@ -1,8 +1,9 @@
 use clap::Parser;
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use walkdir::WalkDir;
@@ -20,9 +21,9 @@ struct Args {
     #[arg(long = "dir", default_value = ".")]
     dir: String,
 
-    /// Skip the migrateMappings gradle step
-    #[arg(long = "do-not-update-biny")]
-    do_not_update_biny: bool,
+    /// Run migrateMappings to remap sources before converting buildscripts
+    #[arg(long = "migrate-mappings")]
+    migrate_mappings: bool,
 
     /// Print version
     #[arg(short = 'v', long = "ver", hide = true)]
@@ -36,7 +37,7 @@ This tool performs the following steps:
   1. Merge src/test/java into src/main/java (if test sources exist) so that
      migrateMappings can remap everything together.
   2. Run ./gradlew migrateMappings to remap sources from Babric biny to
-     Ornithe biny mappings (unless --do-not-update-biny is set).
+     Ornithe biny mappings (if --migrate-mappings is set).
   3. Split remappedSrc back: restore test files to src/test/java, then copy
      the rest to src/main/java.
   4. Transform build.gradle or build.gradle.kts:
@@ -82,13 +83,45 @@ const KNOWN_JARS_JSON: &str = include_str!("../manifest.json");
 
 const CLASS_MAP_JSON: &str = include_str!("../class_map.json");
 
+fn prompt_migrate_mappings() -> bool {
+    println!("Do you want to attempt auto-migrate to latest biny before changing buildscripts to ornithe?");
+    // Orange text (ANSI escape: 38;5;208 = orange)
+    println!("\x1b[38;5;208mIf you use modules- recommended no, else recommended yes\x1b[0m");
+    loop {
+        print!("(y/n): ");
+        io::stdout().flush().ok();
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input).is_err() {
+            return false;
+        }
+        match input.trim().to_lowercase().as_str() {
+            "y" | "yes" => return true,
+            "n" | "no" => return false,
+            _ => println!("Please enter y or n."),
+        }
+    }
+}
+
 fn main() {
+    // Check if --dir was explicitly provided before parsing
+    let dir_explicitly_provided = std::env::args().any(|a| a.starts_with("--dir"));
     let args = Args::parse();
 
     if args.version_flag {
         println!("babric2ornithe {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
     }
+
+    // Determine whether to run migrateMappings
+    let run_migrate_mappings = if args.migrate_mappings {
+        true
+    } else if dir_explicitly_provided {
+        // --dir provided without --migrate-mappings: default off
+        false
+    } else {
+        // Interactive: prompt the user
+        prompt_migrate_mappings()
+    };
 
     let base_dir = PathBuf::from(&args.dir).canonicalize().unwrap_or_else(|e| {
         eprintln!("Error: Cannot resolve directory '{}': {}", args.dir, e);
@@ -110,44 +143,78 @@ fn main() {
         }
     };
 
+    // Parse subprojects from settings.gradle
+    let subprojects = parse_subprojects(&base_dir);
+    if !subprojects.is_empty() {
+        println!("Detected {} subprojects: {}", subprojects.len(), subprojects.join(", "));
+    }
+
+    // Collect all project directories (root + subprojects)
+    let all_project_dirs: Vec<PathBuf> = {
+        let mut dirs = vec![base_dir.clone()];
+        for sp in &subprojects {
+            let sp_dir = base_dir.join(sp);
+            if sp_dir.exists() {
+                dirs.push(sp_dir);
+            }
+        }
+        dirs
+    };
+
     // Step 1: Pre-migration prep (gradle wrapper, loom version, remove deprecated props)
     println!("\n[1/9] Pre-migration prep...");
     pre_migration_prep(&base_dir);
 
-    // Step 2: Handle test sources
-    let test_java_dir = base_dir.join("src/test/java");
-    let main_java_dir = base_dir.join("src/main/java");
-    let has_test_sources = test_java_dir.exists() && dir_has_files(&test_java_dir);
+    // Step 2: Handle test sources for ALL modules
+    println!("\n[2/9] Merging test sources into main for mapping migration...");
+    // Track test state per project directory
+    let mut project_test_paths: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut any_has_test_sources = false;
 
-    // Track which relative paths came from test so we can restore them later
-    let mut test_relative_paths: Vec<PathBuf> = Vec::new();
+    for project_dir in &all_project_dirs {
+        let test_java_dir = project_dir.join("src/test/java");
+        let main_java_dir = project_dir.join("src/main/java");
+        let has_test = test_java_dir.exists() && dir_has_files(&test_java_dir);
 
-    if has_test_sources {
-        println!("\n[2/9] Merging src/test/java into src/main/java for mapping migration...");
-        test_relative_paths = collect_relative_files(&test_java_dir);
-        copy_dir_merge(&test_java_dir, &main_java_dir);
-        println!(
-            "  Merged {} test files into main source set.",
-            test_relative_paths.len()
-        );
-    } else {
-        println!("\n[2/9] No test sources found, skipping merge step.");
+        if has_test {
+            any_has_test_sources = true;
+            let test_paths = collect_relative_files(&test_java_dir);
+            copy_dir_merge(&test_java_dir, &main_java_dir);
+            let display_name = project_dir.strip_prefix(&base_dir)
+                .map(|p| if p.as_os_str().is_empty() { "root".to_string() } else { p.display().to_string() })
+                .unwrap_or_else(|_| project_dir.display().to_string());
+            println!(
+                "  [{}] Merged {} test files into main source set.",
+                display_name, test_paths.len()
+            );
+            project_test_paths.push((project_dir.clone(), test_paths));
+        }
+    }
+    if !any_has_test_sources {
+        println!("  No test sources found in any module.");
     }
 
-    // Step 2: Run migrateMappings
-    if !args.do_not_update_biny {
+    // Step 3: Run migrateMappings for ALL modules
+    if run_migrate_mappings {
         println!("\n[3/9] Running migrateMappings...");
         let gradlew = if cfg!(windows) {
             "gradlew.bat"
         } else {
             "./gradlew"
         };
+
+        // Build task list: root migrateMappings + each subproject's migrateMappings
+        let mut gradle_args: Vec<String> = vec!["migrateMappings".to_string()];
+        for sp in &subprojects {
+            gradle_args.push(format!(":{}:migrateMappings", sp));
+        }
+        gradle_args.push("--mappings".to_string());
+        gradle_args.push("net.glasslauncher:biny:b1.7.3+d90abe9:v2".to_string());
+
+        println!("  Running: {} {}", gradlew, gradle_args.join(" "));
+
         let status = Command::new(gradlew)
-            .args([
-                "migrateMappings",
-                "--mappings",
-                "net.glasslauncher:biny:b1.7.3+d90abe9:v2",
-            ])
+            .args(&gradle_args)
             .current_dir(&base_dir)
             .status();
 
@@ -165,56 +232,81 @@ fn main() {
             }
         }
     } else {
-        println!("\n[3/9] Skipping migrateMappings (--do-not-update-biny).");
+        println!("\n[3/9] Skipping migrateMappings.");
     }
 
-    // Step 3: Handle remappedSrc
-    let remapped_src = base_dir.join("remappedSrc");
-    if remapped_src.exists() {
-        println!("\n[4/9] Processing remappedSrc...");
+    // Step 4: Handle remappedSrc for ALL modules
+    println!("\n[4/9] Processing remappedSrc...");
+    let mut any_remapped = false;
+    for project_dir in &all_project_dirs {
+        let remapped_src = project_dir.join("remappedSrc");
+        if !remapped_src.exists() {
+            continue;
+        }
+        any_remapped = true;
 
-        // 3a: If we had test sources, move them back from remappedSrc to src/test/java
-        if has_test_sources && !test_relative_paths.is_empty() {
-            println!("  Restoring test sources from remappedSrc to src/test/java...");
-            let mut restored_count = 0;
-            for rel_path in &test_relative_paths {
-                let src_file = remapped_src.join(rel_path);
-                let dst_file = test_java_dir.join(rel_path);
-                if src_file.exists() {
-                    if let Some(parent) = dst_file.parent() {
-                        fs::create_dir_all(parent).ok();
-                    }
-                    if let Err(e) = fs::copy(&src_file, &dst_file) {
-                        eprintln!(
-                            "  Warning: Failed to restore test file {}: {}",
-                            rel_path.display(),
-                            e
-                        );
-                    } else {
-                        // Remove from remappedSrc after copying back
-                        fs::remove_file(&src_file).ok();
-                        restored_count += 1;
+        let display_name = project_dir.strip_prefix(&base_dir)
+            .map(|p| if p.as_os_str().is_empty() { "root".to_string() } else { p.display().to_string() })
+            .unwrap_or_else(|_| project_dir.display().to_string());
+        println!("  [{}] Processing remappedSrc...", display_name);
+
+        let test_java_dir = project_dir.join("src/test/java");
+        let main_java_dir = project_dir.join("src/main/java");
+
+        // Restore test files from remappedSrc if this project had test sources
+        if let Some((_dir, test_paths)) = project_test_paths.iter().find(|(d, _)| d == project_dir) {
+            if !test_paths.is_empty() {
+                println!("    Restoring test sources from remappedSrc...");
+                let mut restored_count = 0;
+                for rel_path in test_paths {
+                    let src_file = remapped_src.join(rel_path);
+                    let dst_file = test_java_dir.join(rel_path);
+                    if src_file.exists() {
+                        if let Some(parent) = dst_file.parent() {
+                            fs::create_dir_all(parent).ok();
+                        }
+                        if let Err(e) = fs::copy(&src_file, &dst_file) {
+                            eprintln!(
+                                "    Warning: Failed to restore test file {}: {}",
+                                rel_path.display(),
+                                e
+                            );
+                        } else {
+                            fs::remove_file(&src_file).ok();
+                            restored_count += 1;
+                        }
                     }
                 }
+                cleanup_empty_dirs(&remapped_src);
+                println!("    Restored {} test files.", restored_count);
             }
-            // Clean up empty directories in remappedSrc that were from test
-            cleanup_empty_dirs(&remapped_src);
-            println!("  Restored {} test files.", restored_count);
         }
 
-        // 3b: Copy remaining remappedSrc to src/main/java
+        // Copy remaining remappedSrc to src/main/java
         if remapped_src.exists() && dir_has_files(&remapped_src) {
-            println!("  Copying remaining remappedSrc to src/main/java...");
+            println!("    Copying remaining remappedSrc to src/main/java...");
             copy_dir_merge(&remapped_src, &main_java_dir);
-            println!("  Done copying remapped sources.");
+            println!("    Done.");
         }
-    } else if !args.do_not_update_biny {
-        println!("\n[4/9] No remappedSrc directory found (migrateMappings may not have produced output).");
-    } else {
-        println!("\n[4/9] Skipping remappedSrc processing (no migration was run).");
+
+        // Delete remappedSrc after processing
+        if remapped_src.exists() {
+            if let Err(e) = fs::remove_dir_all(&remapped_src) {
+                eprintln!("    Warning: Failed to delete remappedSrc: {}", e);
+            } else {
+                println!("    Deleted remappedSrc.");
+            }
+        }
+    }
+    if !any_remapped {
+        if run_migrate_mappings {
+            println!("  No remappedSrc directories found.");
+        } else {
+            println!("  Skipping (no migration was run).");
+        }
     }
 
-    // Step 4: Update build.gradle / build.gradle.kts
+    // Step 5: Update build.gradle / build.gradle.kts
     println!("\n[5/9] Updating build configuration...");
     let is_kts = base_dir.join("build.gradle.kts").exists();
     let build_file = if is_kts {
@@ -228,7 +320,7 @@ fn main() {
 
     if build_file.exists() {
         let content = fs::read_to_string(&build_file).unwrap_or_default();
-        let new_content = transform_build_gradle(&content, is_kts, has_test_sources, &known_jars);
+        let new_content = transform_build_gradle(&content, is_kts, any_has_test_sources, &known_jars);
         fs::write(&build_file, &new_content).unwrap_or_else(|e| {
             eprintln!("  Error writing {}: {}", build_file.display(), e);
         });
@@ -237,18 +329,18 @@ fn main() {
             build_file.file_name().unwrap().to_string_lossy()
         );
 
-        // Step 5: Update gradle.properties with known jar versions
+        // Step 6: Update gradle.properties with known jar versions
         println!("\n[6/9] Updating gradle.properties...");
         update_gradle_properties(&base_dir, &new_content, &known_jars);
     } else {
         println!("\n[6/9] Skipping gradle.properties (no build file found).");
     }
 
-    // Step 6: Update settings.gradle / settings.gradle.kts
+    // Step 7: Update settings.gradle / settings.gradle.kts
     println!("\n[7/9] Updating settings...");
     update_settings_gradle(&base_dir, is_kts);
 
-    // Step 7: Update gradle wrapper to 9.3.0
+    // Step 8: Update gradle wrapper to 9.3.0
     println!("\n[8/9] Updating gradle wrapper...");
     update_gradle_wrapper(&base_dir);
 
@@ -258,9 +350,28 @@ fn main() {
 
     println!("\n=== Migration complete! ===");
     println!("Please review the changes and adjust as needed.");
-    if has_test_sources {
+    if any_has_test_sources {
         println!("Note: Test sources were detected and handled.");
     }
+    if !subprojects.is_empty() {
+        println!("Note: {} subprojects were included in the migration.", subprojects.len());
+    }
+}
+
+// ─── Subproject Parsing ─────────────────────────────────────────────────────────
+
+fn parse_subprojects(base_dir: &Path) -> Vec<String> {
+    let settings_file = if base_dir.join("settings.gradle.kts").exists() {
+        base_dir.join("settings.gradle.kts")
+    } else {
+        base_dir.join("settings.gradle")
+    };
+
+    let content = fs::read_to_string(&settings_file).unwrap_or_default();
+    let re = Regex::new(r#"(?m)include\s+['"]([^'"]+)['"]"#).unwrap();
+    re.captures_iter(&content)
+        .map(|cap| cap[1].to_string())
+        .collect()
 }
 
 // ─── File Operations ───────────────────────────────────────────────────────────
@@ -292,7 +403,7 @@ fn pre_migration_prep(base_dir: &Path) {
                 .replace_all(&content, r#"id("fabric-loom") version "1.15.+""#)
                 .to_string();
         } else {
-            let re = Regex::new(r"id\s+'fabric-loom'\s+version\s+'[^']*'").unwrap();
+            let re = Regex::new(r#"id\s+['"]fabric-loom['"]\s+version\s+['"][^'"]*['"]"#).unwrap();
             content = re
                 .replace_all(&content, "id 'fabric-loom' version '1.15.+'")
                 .to_string();
@@ -543,8 +654,8 @@ fn replace_plugins(content: &str, is_kts: bool) -> String {
             r#"apply(plugin = "ploceus")"#,
         );
     } else {
-        // Groovy: id 'fabric-loom' version 'X.Y.Z' -> id 'net.fabricmc.fabric-loom-remap' version '1.15.+'
-        let re = Regex::new(r"id\s+'fabric-loom'\s+version\s+'[^']*'").unwrap();
+        // Groovy: id 'fabric-loom' version 'X.Y.Z' or id "fabric-loom" version "X.Y.Z"
+        let re = Regex::new(r#"id\s+['"]fabric-loom['"]\s+version\s+['"][^'"]*['"]"#).unwrap();
         result = re
             .replace_all(
                 &result,
@@ -552,10 +663,20 @@ fn replace_plugins(content: &str, is_kts: bool) -> String {
             )
             .to_string();
 
-        // Groovy: id 'babric-loom-extension' version 'X.Y.Z' -> id 'ploceus' version '1.15-SNAPSHOT'
-        let re = Regex::new(r"id\s+'babric-loom-extension'\s+version\s+'[^']*'").unwrap();
+        // Groovy: id 'babric-loom-extension' version 'X.Y.Z' or id "babric-loom-extension" version "X.Y.Z"
+        let re = Regex::new(r#"id\s+['"]babric-loom-extension['"]\s+version\s+['"][^'"]*['"]"#).unwrap();
         result = re
             .replace_all(&result, "id 'ploceus' version '1.15-SNAPSHOT'")
+            .to_string();
+
+        // Groovy: apply plugin: "fabric-loom" / apply plugin: 'fabric-loom'
+        let re = Regex::new(r#"apply\s+plugin:\s*['"]fabric-loom['"]"#).unwrap();
+        result = re
+            .replace_all(&result, "apply plugin: 'net.fabricmc.fabric-loom-remap'")
+            .to_string();
+        let re = Regex::new(r#"apply\s+plugin:\s*['"]babric-loom-extension['"]"#).unwrap();
+        result = re
+            .replace_all(&result, "apply plugin: 'ploceus'")
             .to_string();
     }
 
@@ -568,9 +689,50 @@ fn add_ploceus_block(content: &str, _is_kts: bool) -> String {
         return content.to_string();
     }
 
+    // Check if ploceus plugin is applied inside allprojects block
+    let allprojects_applies_ploceus = if let Some((ap_start, ap_end)) = find_block_range(content, "allprojects") {
+        let ap_block = &content[ap_start..ap_end];
+        ap_block.contains("ploceus") || ap_block.contains("babric-loom-extension")
+    } else {
+        false
+    };
+
+    if allprojects_applies_ploceus {
+        // Insert ploceus config inside allprojects, after apply plugin lines
+        if let Some((ap_start, ap_end)) = find_block_range(content, "allprojects") {
+            let ap_block = &content[ap_start..ap_end];
+
+            // Detect indentation inside allprojects
+            let inner_indent = detect_block_inner_indent(ap_block);
+
+            let ploceus_block = format!(
+                "\n{inner_indent}ploceus {{\n{inner_indent}\tsetIntermediaryGeneration(2)\n{inner_indent}}}\n"
+            );
+
+            // Find the last apply plugin line inside allprojects to insert after
+            let re = Regex::new(r"(?m)apply\s+plugin:.*\n").unwrap();
+            let last_apply = re.find_iter(ap_block).last();
+
+            let insert_pos = if let Some(m) = last_apply {
+                ap_start + m.end()
+            } else {
+                // Insert after the opening brace line of allprojects
+                let brace_pos = ap_block.find('{').unwrap();
+                let after_brace = ap_block[brace_pos + 1..].find('\n')
+                    .map(|p| ap_start + brace_pos + 1 + p + 1)
+                    .unwrap_or(ap_start + brace_pos + 1);
+                after_brace
+            };
+
+            let mut result = content.to_string();
+            result.insert_str(insert_pos, &ploceus_block);
+            return result;
+        }
+    }
+
+    // Default: insert after plugins block at root level
     let ploceus_block = "\nploceus {\n\tsetIntermediaryGeneration(2)\n}\n";
 
-    // Insert after the plugins block closing brace
     if let Some(pos) = find_block_end(content, "plugins") {
         let insert_pos = pos + 1;
         let mut result = content.to_string();
@@ -579,6 +741,26 @@ fn add_ploceus_block(content: &str, _is_kts: bool) -> String {
     } else {
         format!("{}{}", content, ploceus_block)
     }
+}
+
+/// Detect the indentation used by lines inside a block (first non-empty content line after the opening brace)
+fn detect_block_inner_indent(block: &str) -> String {
+    // Find the opening brace, then look at lines after it
+    let brace_pos = match block.find('{') {
+        Some(p) => p,
+        None => return "\t".to_string(),
+    };
+    // Get content after the opening brace
+    let after_brace = &block[brace_pos + 1..];
+    for line in after_brace.lines().skip(1) {  // skip remainder of the brace line
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "{" || trimmed == "}" {
+            continue;
+        }
+        let indent_len = line.len() - trimmed.len();
+        return line[..indent_len].to_string();
+    }
+    "\t".to_string()
 }
 
 fn remove_babric_loom_config(content: &str) -> String {
@@ -618,6 +800,7 @@ fn remove_babric_loom_config(content: &str) -> String {
 fn replace_mappings(content: &str, is_kts: bool) -> String {
     let mut result = content.to_string();
 
+    // NOTE: Use NoExpand to prevent $ being interpreted as capture group references
     let replacement_kts = r#"mappings(ploceus.mappings("net.glasslauncher:biny-ornithe:b1.7.3+build.${project.properties["biny_mappings"]}:mergedv2"))"#;
     let replacement_groovy = r#"mappings(ploceus.mappings("net.glasslauncher:biny-ornithe:b1.7.3+build.${project.biny_mappings}:mergedv2"))"#;
 
@@ -626,7 +809,7 @@ fn replace_mappings(content: &str, is_kts: bool) -> String {
         let re = Regex::new(r#"mappings\([^)]*"net\.glasslauncher:biny:[^"]*:v2"[^)]*\)"#)
             .unwrap();
         if re.is_match(&result) {
-            result = re.replace_all(&result, replacement_kts).to_string();
+            result = re.replace_all(&result, regex::NoExpand(replacement_kts)).to_string();
             return result;
         }
 
@@ -645,7 +828,7 @@ fn replace_mappings(content: &str, is_kts: bool) -> String {
         let re =
             Regex::new(r#"mappings\s+"net\.glasslauncher:biny:[^"]*:v2""#).unwrap();
         if re.is_match(&result) {
-            result = re.replace_all(&result, replacement_groovy).to_string();
+            result = re.replace_all(&result, regex::NoExpand(replacement_groovy)).to_string();
             return result;
         }
 
@@ -653,7 +836,7 @@ fn replace_mappings(content: &str, is_kts: bool) -> String {
         let re = Regex::new(r#"mappings\s*\([^)]*"net\.glasslauncher:biny:[^"]*:v2"[^)]*\)"#)
             .unwrap();
         if re.is_match(&result) {
-            result = re.replace_all(&result, replacement_groovy).to_string();
+            result = re.replace_all(&result, regex::NoExpand(replacement_groovy)).to_string();
             return result;
         }
 
@@ -678,28 +861,6 @@ fn add_ploceus_dependencies(content: &str, is_kts: bool) -> String {
         return content.to_string();
     }
 
-    let ploceus_deps = if is_kts {
-        concat!(
-            "\n",
-            "\t\"clientExceptions\"(ploceus.raven(project.properties[\"client_raven_build\"] as String, \"client\"))\n",
-            "\t\"serverExceptions\"(ploceus.raven(project.properties[\"server_raven_build\"] as String, \"server\"))\n",
-            "\t\"clientSignatures\"(ploceus.sparrow(project.properties[\"client_sparrow_build\"] as String, \"client\"))\n",
-            "\t\"serverSignatures\"(ploceus.sparrow(project.properties[\"server_sparrow_build\"] as String, \"server\"))\n",
-            "\t\"clientNests\"(\"net.glasslauncher:biny-nests:b1.7.3-client+build.2\")\n",
-            "\t\"serverNests\"(\"net.glasslauncher:biny-nests:b1.7.3-server+build.2\")\n",
-        )
-    } else {
-        concat!(
-            "\n",
-            "\tclientExceptions ploceus.raven(project.client_raven_build, 'client')\n",
-            "\tserverExceptions ploceus.raven(project.server_raven_build, 'server')\n",
-            "\tclientSignatures ploceus.sparrow(project.client_sparrow_build, 'client')\n",
-            "\tserverSignatures ploceus.sparrow(project.server_sparrow_build, 'server')\n",
-            "\t\"clientNests\"(\"net.glasslauncher:biny-nests:b1.7.3-client+build.2\")\n",
-            "\t\"serverNests\"(\"net.glasslauncher:biny-nests:b1.7.3-server+build.2\")\n",
-        )
-    };
-
     // Find the mappings line and insert after it
     // Try ploceus.mappings first, then fall back to any "mappings" line in dependencies
     let mappings_pos = content.find("mappings(ploceus.mappings(")
@@ -710,6 +871,35 @@ fn add_ploceus_dependencies(content: &str, is_kts: bool) -> String {
         });
 
     if let Some(start) = mappings_pos {
+        // Detect indent from the mappings line
+        let line_start = content[..start].rfind('\n').map(|p| p + 1).unwrap_or(0);
+        let mappings_line = &content[line_start..];
+        let indent = &mappings_line[..mappings_line.len() - mappings_line.trim_start().len()];
+
+        let ploceus_deps = if is_kts {
+            format!(
+                "\n\
+                 {indent}\"clientExceptions\"(ploceus.raven(project.properties[\"client_raven_build\"] as String, \"client\"))\n\
+                 {indent}\"serverExceptions\"(ploceus.raven(project.properties[\"server_raven_build\"] as String, \"server\"))\n\
+                 {indent}\"clientSignatures\"(ploceus.sparrow(project.properties[\"client_sparrow_build\"] as String, \"client\"))\n\
+                 {indent}\"serverSignatures\"(ploceus.sparrow(project.properties[\"server_sparrow_build\"] as String, \"server\"))\n\
+                 {indent}\"clientNests\"(\"net.glasslauncher:biny-nests:b1.7.3-client+build.2\")\n\
+                 {indent}\"serverNests\"(\"net.glasslauncher:biny-nests:b1.7.3-server+build.2\")\n",
+                indent = indent,
+            )
+        } else {
+            format!(
+                "\n\
+                 {indent}clientExceptions ploceus.raven(project.client_raven_build, 'client')\n\
+                 {indent}serverExceptions ploceus.raven(project.server_raven_build, 'server')\n\
+                 {indent}clientSignatures ploceus.sparrow(project.client_sparrow_build, 'client')\n\
+                 {indent}serverSignatures ploceus.sparrow(project.server_sparrow_build, 'server')\n\
+                 {indent}\"clientNests\"(\"net.glasslauncher:biny-nests:b1.7.3-client+build.2\")\n\
+                 {indent}\"serverNests\"(\"net.glasslauncher:biny-nests:b1.7.3-server+build.2\")\n",
+                indent = indent,
+            )
+        };
+
         // Find end of this line (handle possible multi-paren expressions)
         let line_end = content[start..]
             .find('\n')
@@ -717,7 +907,7 @@ fn add_ploceus_dependencies(content: &str, is_kts: bool) -> String {
             .unwrap_or(content.len());
 
         let mut result = content.to_string();
-        result.insert_str(line_end, ploceus_deps);
+        result.insert_str(line_end, &ploceus_deps);
         return result;
     }
 
@@ -750,6 +940,7 @@ fn update_java_version(content: &str) -> String {
     let mut result = content.to_string();
 
     result = result.replace("JavaVersion.VERSION_17", "JavaVersion.VERSION_21");
+    result = result.replace("JavaLanguageVersion.of(17)", "JavaLanguageVersion.of(21)");
 
     let re = Regex::new(r"options\.release\s*=\s*17").unwrap();
     result = re.replace_all(&result, "options.release = 21").to_string();
@@ -789,68 +980,60 @@ fn update_java_version(content: &str) -> String {
 fn update_repositories(content: &str, is_kts: bool) -> String {
     let mut result = content.to_string();
 
-    let has_modrinth = content.contains("modrinth");
-    let has_wispforest = content.contains("wispforest");
-    let has_minecraftforge = content.contains("minecraftforge");
-
-    // Build the new repositories block
-    let mut repo_lines: Vec<String> = Vec::new();
-
-    if is_kts {
-        repo_lines.push("\tmavenLocal()".into());
-        repo_lines.push("\tmaven(\"https://mvn.devos.one/releases\")".into());
-        repo_lines.push("\tmaven(\"https://maven.glass-launcher.net/releases\")".into());
-        repo_lines.push("\tmaven(\"https://maven.glass-launcher.net/babric\")".into());
-        repo_lines.push("\tmaven(\"https://maven.glass-launcher.net/snapshots\")".into());
-        repo_lines.push("\tmaven(\"https://maven.ornithemc.net/releases\")".into());
-        repo_lines.push("\tmaven(\"https://matthewperiut.github.io/repository\")".into());
-        repo_lines.push("\tmaven(\"https://jitpack.io/\")".into());
-        if has_minecraftforge {
-            repo_lines.push("\tmaven(\"https://maven.minecraftforge.net/\")".into());
-        }
-        if has_wispforest {
-            repo_lines.push("\tmaven(\"https://maven.wispforest.io\")".into());
-        }
-        repo_lines.push("\tmavenCentral()".into());
-        if has_modrinth {
-            repo_lines.push(
-                "\texclusiveContent {\n\t\tforRepository {\n\t\t\tmaven(\"https://api.modrinth.com/maven\")\n\t\t}\n\t\tfilter {\n\t\t\tincludeGroup(\"maven.modrinth\")\n\t\t}\n\t}".into(),
-            );
-        }
-    } else {
-        repo_lines.push("\tmavenLocal()".into());
-        repo_lines.push("\tmaven { url = 'https://mvn.devos.one/releases' }".into());
-        repo_lines.push("\tmaven { url = \"https://maven.glass-launcher.net/releases\" }".into());
-        repo_lines.push("\tmaven { url = \"https://maven.glass-launcher.net/babric\" }".into());
-        repo_lines.push("\tmaven { url = \"https://maven.glass-launcher.net/snapshots\" }".into());
-        repo_lines.push("\tmaven { url = \"https://maven.ornithemc.net/releases\" }".into());
-        repo_lines
-            .push("\tmaven { url = \"https://matthewperiut.github.io/repository\" }".into());
-        repo_lines.push("\tmaven { url = \"https://jitpack.io/\" }".into());
-        if has_minecraftforge {
-            repo_lines
-                .push("\tmaven { url = \"https://maven.minecraftforge.net/\" }".into());
-        }
-        if has_wispforest {
-            repo_lines
-                .push("\tmaven { url = \"https://maven.wispforest.io\" }".into());
-        }
-        repo_lines.push("\tmavenCentral()".into());
-        if has_modrinth {
-            repo_lines.push(
-                "\texclusiveContent {\n\t\tforRepository {\n\t\t\tmaven{ url = \"https://api.modrinth.com/maven\" }\n\t\t}\n\t\tfilter {\n\t\t\tincludeGroup(\"maven.modrinth\")\n\t\t}\n\t}".into(),
-            );
-        }
-    }
-
-    let new_repos_block = format!("repositories {{\n{}\n}}", repo_lines.join("\n"));
-
-    // Find and replace the top-level repositories block
+    // Preserve existing repositories block, just add new repos that are missing
     if let Some((start, end)) = find_toplevel_repositories_block(&result) {
-        result = format!("{}{}{}", &result[..start], new_repos_block, &result[end..]);
+        let repos_block = &result[start..end];
+
+        // Detect indentation from existing maven lines
+        let indent = detect_repos_indent(repos_block);
+
+        // Repos to add if not already present
+        let repos_to_add: Vec<(&str, String)> = if is_kts {
+            vec![
+                ("maven.ornithemc.net/releases", format!("{}maven(\"https://maven.ornithemc.net/releases\")", indent)),
+                ("mvn.devos.one", format!("{}maven(\"https://mvn.devos.one/releases\")", indent)),
+                ("matthewperiut.github.io", format!("{}maven(\"https://matthewperiut.github.io/repository\")", indent)),
+            ]
+        } else {
+            vec![
+                ("maven.ornithemc.net/releases", format!("{}maven {{ url = \"https://maven.ornithemc.net/releases\" }}", indent)),
+                ("mvn.devos.one", format!("{}maven {{ url = \"https://mvn.devos.one/releases\" }}", indent)),
+                ("matthewperiut.github.io", format!("{}maven {{ url = \"https://matthewperiut.github.io/repository\" }}", indent)),
+            ]
+        };
+
+        let mut insert_text = String::new();
+        for (url_key, repo_line) in &repos_to_add {
+            if !repos_block.contains(url_key) {
+                insert_text.push('\n');
+                insert_text.push_str(repo_line);
+            }
+        }
+
+        if !insert_text.is_empty() {
+            // Insert before the closing } of the repos block
+            // Find the last newline before }, insert our repos there
+            let close_pos = end - 1; // position of }
+            let block_before_close = &result[start..close_pos];
+            if let Some(last_nl) = block_before_close.rfind('\n') {
+                let insert_at = start + last_nl;
+                result.insert_str(insert_at, &insert_text);
+            }
+        }
     }
 
     result
+}
+
+fn detect_repos_indent(repos_block: &str) -> String {
+    for line in repos_block.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("maven") || trimmed.starts_with("exclusiveContent") {
+            let indent_end = line.len() - trimmed.len();
+            return line[..indent_end].to_string();
+        }
+    }
+    "\t\t".to_string()
 }
 
 fn find_toplevel_repositories_block(content: &str) -> Option<(usize, usize)> {
@@ -900,12 +1083,6 @@ fn handle_mod_dependencies(content: &str, known_jars: &KnownJars, is_kts: bool) 
     let lines: Vec<&str> = content.lines().collect();
     let mut result_lines: Vec<String> = Vec::new();
 
-    let known_set: HashSet<(String, String)> = known_jars
-        .jars
-        .iter()
-        .map(|j| (j.group.clone(), j.artifact.clone()))
-        .collect();
-
     // Regex to extract group:artifact:version from dependency lines
     let dep_re = Regex::new(r#"['"]([^'"/:]+(?:\.[^'"/:]+)*):([^'"/:]+):([^'")\s}]+)"#).unwrap();
 
@@ -943,29 +1120,72 @@ fn handle_mod_dependencies(content: &str, known_jars: &KnownJars, is_kts: bool) 
                 continue;
             }
 
-            let is_known = known_set.contains(&(group.to_string(), artifact.to_string()));
+            // Match by (group, artifact) or by artifact alone for maven.modrinth proxy
+            // Normalize hyphens for modrinth matching (e.g. "bh-creative" -> "bhcreative" matches "BHCreative")
+            let known_jar_opt = known_jars.jars.iter().find(|j| {
+                (j.group == group && j.artifact == artifact)
+                    || (group == "maven.modrinth" && {
+                        let norm_manifest = j.artifact.to_lowercase().replace('-', "");
+                        let norm_dep = artifact.to_lowercase().replace('-', "");
+                        norm_manifest == norm_dep
+                    })
+            });
 
-            if is_known {
-                let known_jar = known_jars
-                    .jars
-                    .iter()
-                    .find(|j| j.group == group && j.artifact == artifact)
-                    .unwrap();
+            if let Some(known_jar) = known_jar_opt {
 
-                let prop_name = artifact_to_property_name(artifact);
+                // Use the real group/artifact from the manifest (not modrinth proxy)
+                let real_group = &known_jar.group;
+                let real_artifact = &known_jar.artifact;
+                let prop_name = artifact_to_property_name(real_artifact);
+
+                // Detect multi-line block and check for transitive = false
+                let is_multiline = has_trailing_open_brace(trimmed)
+                    || (i + 1 < lines.len() && lines[i + 1].trim() == "{");
+                let has_transitive = if is_multiline {
+                    peek_block_for_transitive_false(&lines, i)
+                } else {
+                    trimmed.contains("transitive") && trimmed.contains("false")
+                };
+
                 let new_line =
-                    rewrite_known_dep_line(line, group, artifact, &prop_name, is_kts, known_jar);
+                    rewrite_known_dep_line(line, real_group, real_artifact, &prop_name, is_kts, known_jar, has_transitive);
                 result_lines.push(new_line);
 
-                // If the original had a multi-line block, consume it
-                if trimmed.ends_with('{') && !trimmed.contains('}') {
+                // If the original had a multi-line block, consume it and preserve non-babric content
+                if is_multiline {
+                    let mut preserved_lines: Vec<String> = Vec::new();
+                    if !has_trailing_open_brace(trimmed) {
+                        // '{' is on the next line
+                        i += 1;
+                    }
                     i += 1;
                     while i < lines.len() {
-                        if lines[i].trim() == "}" {
+                        let inner_trimmed = lines[i].trim();
+                        if inner_trimmed == "}" {
                             i += 1;
                             break;
                         }
+                        // Keep non-babric, non-transitive block content
+                        let is_babric_exclude = inner_trimmed.contains("exclude") && inner_trimmed.contains("babric");
+                        let is_transitive = inner_trimmed.contains("transitive") && inner_trimmed.contains("false");
+                        if !is_babric_exclude && !is_transitive && !inner_trimmed.is_empty() {
+                            preserved_lines.push(lines[i].to_string());
+                        }
                         i += 1;
+                    }
+                    // If there are preserved lines, append them as a block after the rewritten dep
+                    if !preserved_lines.is_empty() {
+                        let indent = get_indent(line);
+                        // Rewrite the last line to open a block
+                        if let Some(last) = result_lines.last_mut() {
+                            if !last.trim_end().ends_with('{') {
+                                last.push_str(" {");
+                            }
+                        }
+                        for pl in &preserved_lines {
+                            result_lines.push(pl.clone());
+                        }
+                        result_lines.push(format!("{}}}", indent));
                     }
                     continue;
                 }
@@ -979,10 +1199,10 @@ fn handle_mod_dependencies(content: &str, known_jars: &KnownJars, is_kts: bool) 
                 result_lines.push(format!("{}// {}", indent, trimmed));
 
                 // If there's a multi-line block, comment that too
-                if (trimmed.ends_with('{') && !trimmed.contains('}'))
+                if has_trailing_open_brace(trimmed)
                     || (i + 1 < lines.len() && lines[i + 1].trim() == "{")
                 {
-                    if !trimmed.ends_with('{') {
+                    if !has_trailing_open_brace(trimmed) {
                         // Next line is {
                         i += 1;
                         result_lines
@@ -1012,7 +1232,12 @@ fn handle_mod_dependencies(content: &str, known_jars: &KnownJars, is_kts: bool) 
         i += 1;
     }
 
-    result_lines.join("\n")
+    let mut joined = result_lines.join("\n");
+    // Preserve trailing newline if original had one
+    if content.ends_with('\n') && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
 }
 
 fn is_mod_dependency_line(trimmed: &str) -> bool {
@@ -1035,6 +1260,36 @@ fn get_indent(line: &str) -> &str {
     &line[..line.len() - trimmed_len]
 }
 
+/// Check if a trimmed line ends with a block-opening '{' that is NOT part of
+/// Gradle string interpolation like ${...}. Works by counting braces: ${...}
+/// pairs are balanced, so a trailing '{' that opens a block will have more
+/// opens than closes.
+fn has_trailing_open_brace(trimmed: &str) -> bool {
+    if !trimmed.ends_with('{') {
+        return false;
+    }
+    let opens = trimmed.chars().filter(|&c| c == '{').count();
+    let closes = trimmed.chars().filter(|&c| c == '}').count();
+    opens > closes
+}
+
+/// Look ahead in lines from start_idx+1 to find if the multi-line block
+/// contains "transitive = false" or "transitive false"
+fn peek_block_for_transitive_false(lines: &[&str], start_idx: usize) -> bool {
+    let mut j = start_idx + 1;
+    while j < lines.len() {
+        let inner = lines[j].trim();
+        if inner == "}" {
+            break;
+        }
+        if inner.contains("transitive") && inner.contains("false") {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
 fn artifact_to_property_name(artifact: &str) -> String {
     match artifact {
         "GlassConfigAPI" => "gcapi_version".to_string(),
@@ -1054,6 +1309,7 @@ fn rewrite_known_dep_line(
     prop_name: &str,
     is_kts: bool,
     _known_jar: &KnownJar,
+    has_transitive_false: bool,
 ) -> String {
     let indent = get_indent(original_line);
     let trimmed = original_line.trim();
@@ -1077,9 +1333,6 @@ fn rewrite_known_dep_line(
         "modImplementation"
     };
 
-    let has_transitive_false =
-        trimmed.contains("transitive") && trimmed.contains("false");
-
     if is_kts {
         let version_ref = format!(
             r#"${{project.properties["{}"]}}"#,
@@ -1087,14 +1340,12 @@ fn rewrite_known_dep_line(
         );
         if has_transitive_false {
             format!(
-                r#"{}{}("{}:{}:{}") {{
-{}	isTransitive = false
-{}}}"#,
+                "{}{}(\"{}:{}:{}\") {{\n{}\tisTransitive = false\n{}}}",
                 indent, config, group, artifact, version_ref, indent, indent
             )
         } else {
             format!(
-                r#"{}{}("{}:{}:{}")"#,
+                "{}{}(\"{}:{}:{}\")",
                 indent, config, group, artifact, version_ref
             )
         }
@@ -1102,12 +1353,12 @@ fn rewrite_known_dep_line(
         let version_ref = format!("${{project.{}}}", prop_name);
         if has_transitive_false {
             format!(
-                r#"{}{}("{}:{}:{}") {{ transitive false }}"#,
-                indent, config, group, artifact, version_ref
+                "{}{}(\"{}:{}:{}\") {{\n{}\ttransitive = false\n{}}}",
+                indent, config, group, artifact, version_ref, indent, indent
             )
         } else {
             format!(
-                "{}{} \"{}:{}:{}\"",
+                "{}{}(\"{}:{}:{}\")",
                 indent, config, group, artifact, version_ref
             )
         }
@@ -1117,10 +1368,15 @@ fn rewrite_known_dep_line(
 fn add_starac_and_lwjgl_exclusion(content: &str, is_kts: bool) -> String {
     let mut result = content.to_string();
 
+    // Detect indentation from existing dependency lines
+    let dep_indent = detect_dependency_indent(&result);
+    // Detect indent level of the dependencies block itself (for sibling blocks like configurations)
+    let block_indent = detect_dependencies_block_indent(&result);
+
     let starac_dep = if is_kts {
-        "\tmodImplementation(\"com.periut:starac:${project.properties[\"starac_version\"]}\")"
+        format!("{}modImplementation(\"com.periut:starac:${{project.properties[\"starac_version\"]}}\")", dep_indent)
     } else {
-        "\tmodImplementation \"com.periut:starac:${project.starac_version}\""
+        format!("{}modImplementation \"com.periut:starac:${{project.starac_version}}\"", dep_indent)
     };
 
     // Remove any existing starac modImplementation so we can re-place it at the end
@@ -1137,18 +1393,44 @@ fn add_starac_and_lwjgl_exclusion(content: &str, is_kts: bool) -> String {
 
     // Add LWJGL exclusion if not present
     if !result.contains("org.lwjgl.lwjgl") {
+        let inner_indent = format!("{}\t", block_indent);
         let exclusion = if is_kts {
-            "\n// Exclude Legacy Fabric LWJGL 2 wrapper (starac provides LWJGL 3)\nconfigurations.configureEach {\n\texclude(group = \"org.lwjgl.lwjgl\")\n}\n"
+            format!(
+                "\n{bi}// Exclude Legacy Fabric LWJGL 2 wrapper (starac provides LWJGL 3)\n{bi}configurations.configureEach {{\n{ii}exclude(group = \"org.lwjgl.lwjgl\")\n{bi}}}\n",
+                bi = block_indent, ii = inner_indent
+            )
         } else {
-            "\n// Exclude Legacy Fabric LWJGL 2 wrapper (starac provides LWJGL 3)\nconfigurations.configureEach {\n\texclude group: 'org.lwjgl.lwjgl'\n}\n"
+            format!(
+                "\n{bi}// Exclude Legacy Fabric LWJGL 2 wrapper (starac provides LWJGL 3)\n{bi}configurations.configureEach {{\n{ii}exclude group: 'org.lwjgl.lwjgl'\n{bi}}}\n",
+                bi = block_indent, ii = inner_indent
+            )
         };
 
         if let Some((_deps_start, deps_end)) = find_block_range(&result, "dependencies") {
-            result.insert_str(deps_end, exclusion);
+            result.insert_str(deps_end, &exclusion);
         }
     }
 
     result
+}
+
+/// Detect indentation used by dependency lines (modImplementation, implementation, etc.)
+fn detect_dependency_indent(content: &str) -> String {
+    let re = Regex::new(r"(?m)^(\s+)(modImplementation|implementation|modRuntimeOnly|mappings)[\s(]").unwrap();
+    if let Some(caps) = re.captures(content) {
+        return caps.get(1).unwrap().as_str().to_string();
+    }
+    "\t".to_string()
+}
+
+/// Detect the indentation of the `dependencies {` line itself
+fn detect_dependencies_block_indent(content: &str) -> String {
+    // Use [^\S\n]* to match only horizontal whitespace (not newlines)
+    let re = Regex::new(r"(?m)^([^\S\n]*)dependencies\s*\{").unwrap();
+    if let Some(caps) = re.captures(content) {
+        return caps.get(1).unwrap().as_str().to_string();
+    }
+    String::new()
 }
 
 fn add_test_no_fail(content: &str, is_kts: bool) -> String {
@@ -1215,21 +1497,24 @@ fn update_gradle_properties(base_dir: &Path, build_content: &str, known_jars: &K
     }
 
     // Add version properties for known jars that appear in build
+    // Use regex to match artifact in dependency coordinate context (after ':') to avoid
+    // false positives from URL strings or comments containing the artifact name
     for jar in &known_jars.jars {
         let prop_name = artifact_to_property_name(&jar.artifact);
-        if build_content.contains(&jar.artifact) {
+        let artifact_in_dep = Regex::new(&format!(r":{}:", regex::escape(&jar.artifact))).unwrap();
+        if artifact_in_dep.is_match(build_content) {
             // Check if property already exists (possibly with old value)
             let has_prop = props_content.contains(&format!("{}=", prop_name))
                 || props_content.contains(&format!("{} =", prop_name));
             if has_prop {
-                // Update existing property value
+                // Update existing property value (allow leading whitespace like tabs)
                 let re = Regex::new(&format!(
-                    r"(?m)^{}\s*=\s*.*$",
+                    r"(?m)^(\s*){}\s*=\s*.*$",
                     regex::escape(&prop_name)
                 ))
                 .unwrap();
                 props_content = re
-                    .replace(&props_content, format!("{} = {}", prop_name, jar.version))
+                    .replace(&props_content, format!("${{1}}{} = {}", prop_name, jar.version))
                     .to_string();
             } else {
                 added_props.push(format!("{} = {}", prop_name, jar.version));
@@ -1238,12 +1523,12 @@ fn update_gradle_properties(base_dir: &Path, build_content: &str, known_jars: &K
     }
 
     // Update loader version
-    let re = Regex::new(r"(?m)^loader_version\s*=\s*(.+)$").unwrap();
+    let re = Regex::new(r"(?m)^(\s*)loader_version\s*=\s*(.+)$").unwrap();
     let old_version_owned: Option<String> = re
         .captures(&props_content)
         .and_then(|caps| {
-            let v = caps.get(1).unwrap().as_str().trim().to_string();
-            if v.starts_with("0.1") && !v.starts_with("0.16") {
+            let v = caps.get(2).unwrap().as_str().trim().to_string();
+            if v.starts_with("0.14") || v.starts_with("0.15") {
                 Some(v)
             } else {
                 None
@@ -1251,7 +1536,7 @@ fn update_gradle_properties(base_dir: &Path, build_content: &str, known_jars: &K
         });
     if let Some(old_version) = old_version_owned {
         props_content = re
-            .replace(&props_content, "loader_version=0.16.9")
+            .replace(&props_content, "${1}loader_version=0.16.9")
             .to_string();
         println!("  Updated loader_version: {} -> 0.16.9", old_version);
     }
@@ -1456,81 +1741,24 @@ fn rename_injected_interfaces(base_dir: &Path) {
             }
         };
 
-        let mut data: serde_json::Value = match serde_json::from_str(&content) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("  Error parsing {}: {}", path.display(), e);
+        // Use simple string find-and-replace to preserve formatting exactly
+        let mut new_content = content.clone();
+        let mut changes = 0;
+
+        for (old_name, new_name) in &class_map {
+            if new_content.contains(old_name.as_str()) {
+                new_content = new_content.replace(old_name.as_str(), new_name);
+                changes += 1;
+            }
+        }
+
+        if changes > 0 {
+            if let Err(e) = fs::write(path, &new_content) {
+                eprintln!("  Error writing {}: {}", path.display(), e);
                 continue;
             }
-        };
-
-        let key = "loom:injected_interfaces";
-
-        // Check top-level or data["custom"] for the key
-        let in_custom = if data.get(key).is_some() {
-            false
-        } else if data
-            .get("custom")
-            .and_then(|c| c.get(key))
-            .is_some()
-        {
-            true
-        } else {
-            continue;
-        };
-
-        let interfaces_obj = if in_custom {
-            data["custom"][key].clone()
-        } else {
-            data[key].clone()
-        };
-
-        if let serde_json::Value::Object(map) = interfaces_obj {
-            let mut new_map = serde_json::Map::new();
-            let mut changes = Vec::new();
-
-            for (class_name, interface_list) in map {
-                let new_name = class_map
-                    .get(&class_name)
-                    .cloned()
-                    .unwrap_or_else(|| class_name.clone());
-                if new_name != class_name {
-                    changes.push((class_name.clone(), new_name.clone()));
-                }
-                new_map.insert(new_name, interface_list);
-            }
-
-            if changes.is_empty() {
-                continue;
-            }
-
-            let new_value = serde_json::Value::Object(new_map);
-            if in_custom {
-                data["custom"][key] = new_value;
-            } else {
-                data[key] = new_value;
-            }
-
-            match serde_json::to_string_pretty(&data) {
-                Ok(json_str) => {
-                    let output = format!("{}\n", json_str);
-                    if let Err(e) = fs::write(path, &output) {
-                        eprintln!("  Error writing {}: {}", path.display(), e);
-                        continue;
-                    }
-                }
-                Err(e) => {
-                    eprintln!("  Error serializing {}: {}", path.display(), e);
-                    continue;
-                }
-            }
-
-            println!("  {}", path.display());
-            for (old, new) in &changes {
-                println!("    {} -> {}", old, new);
-            }
-
-            total_changes += changes.len();
+            println!("  {} ({} replacements)", path.display(), changes);
+            total_changes += changes;
             files_modified += 1;
         }
     }
